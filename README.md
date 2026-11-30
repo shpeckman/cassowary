@@ -106,7 +106,9 @@ with that magnitude, so a constraint near zero can report a tiny violation. Coef
 are compared relative to the largest one in their constraint, so `x * 1e-12 == 1` and
 `x * 1e12 == 3e12` solve exactly. A constraint's violation counts in its own units:
 `(x * 1000 == 1000).strength(:weak)` weighs 1000 times more per unit of `x` than
-`(x == 5).strength(:weak)`.
+`(x == 5).strength(:weak)`. When rounding accumulated over a long session stalls the
+simplex method, the solver rebuilds its tableau from its constraints and edits and
+carries on; that call then costs about as much as adding every constraint again.
 
 ### Strengths
 

@@ -64,8 +64,21 @@ class Cassowary::Solver
   # largest magnitude the solver has been given.
   private CONSTANT_EPSILON = 1.0e-8
 
+  # A pivot element smaller than this times the largest coefficient of its row is
+  # rounding noise; dividing by it would blow the tableau up.
+  private PIVOT_TOLERANCE = 1.0e-7
+
   # Rows kept for reuse by the rollback journal.
   private SPARE_ROWS = 256
+
+  # Pivots one simplex run may take per symbol, plus a floor, before the solver assumes
+  # rounding has made it cycle.
+  private PIVOTS_PER_SYMBOL =  16
+  private PIVOTS_FLOOR      = 256
+
+  # Raised when rounding has corrupted the tableau; `#recovering` rebuilds it.
+  private class Stall < Exception
+  end
 
   @cns = Hash(Constraint, Tag).new
   # Largest constant magnitude added or suggested, at least 1; scales `negligible?`.
@@ -100,7 +113,14 @@ class Cassowary::Solver
   # A rejected constraint leaves the solver unchanged.
   def add(constraint : Constraint) : Constraint
     raise DuplicateConstraint.new(constraint) if @cns.has_key?(constraint)
+    conflicts = recovering { insert(constraint) }
+    raise UnsatisfiableConstraint.new(constraint, conflicts) if conflicts
+    constraint
+  end
 
+  # Adds *constraint* to the tableau. Returns the required constraints it conflicts with,
+  # or nil once it is added.
+  private def insert(constraint : Constraint) : Array(Constraint)?
     grow_scale(constraint.scaled_constant)
     tag, row = create_row(constraint)
     subject = choose_subject(row, tag)
@@ -130,7 +150,7 @@ class Cassowary::Solver
     if conflicts
       free_symbol(tag.marker)
       free_symbol(tag.other) unless tag.other.invalid?
-      raise UnsatisfiableConstraint.new(constraint, conflicts)
+      return conflicts
     end
 
     @cns[constraint] = tag
@@ -138,7 +158,7 @@ class Cassowary::Solver
     @markers[tag.other.id] = constraint unless tag.other.invalid?
     each_variable(constraint) { |variable| retain(variable) }
     @dirty = true
-    constraint
+    nil
   end
 
   # Adds every constraint of *constraints*, in order.
@@ -168,7 +188,11 @@ class Cassowary::Solver
 
     remove_marker_effects(tag.marker, constraint.strength) if tag.marker.error?
     remove_marker_effects(tag.other, constraint.strength) if tag.other.error?
-    remove_symbol(tag.marker) || raise InternalError.new("Failed to find leaving row")
+    unless remove_symbol(tag.marker)
+      # The constraint is already out of `@cns`, so the rebuild completes the removal.
+      rebuild
+      return
+    end
     free_symbol(tag.marker)
     drop_symbol(tag.other) unless tag.other.invalid?
     each_variable(constraint) { |variable| release(variable) }
@@ -241,14 +265,14 @@ class Cassowary::Solver
   #
   # Unlike `#update`, this lets several solvers share a variable.
   def [](variable : Variable) : Float64
-    optimize_objective
+    recovering { optimize_objective }
     value_of(@vars[variable.object_id]?.try(&.symbol))
   end
 
   # Returns the value of *expression* under the solver's solution, without writing
   # into any variable.
   def [](expression : Expression) : Float64
-    optimize_objective
+    recovering { optimize_objective }
     expression.terms.sum(expression.constant) do |term|
       term.coefficient * value_of(@vars[term.variable.object_id]?.try(&.symbol))
     end
@@ -338,11 +362,13 @@ class Cassowary::Solver
   # Raises `UnknownEdit` if *variable* is not an edit variable and `ArgumentError` if
   # *value* is NaN or infinite.
   def suggest(variable : Variable, value : Number) : Nil
-    info = edit_info(variable)
+    edit_info(variable)
     check_finite(value)
-    optimize_objective
-    shift(variable, info, value.to_f64)
-    restore_feasibility
+    recovering do
+      optimize_objective
+      shift(variable, edit_info(variable), value.to_f64)
+      restore_feasibility
+    end
   end
 
   # Suggests a value for each edit variable in *values*, a collection of
@@ -359,9 +385,11 @@ class Cassowary::Solver
       edit_info(variable)
       check_finite(value)
     end
-    optimize_objective
-    values.each { |variable, value| shift(variable, edit_info(variable), value.to_f64) }
-    restore_feasibility
+    recovering do
+      optimize_objective
+      values.each { |variable, value| shift(variable, edit_info(variable), value.to_f64) }
+      restore_feasibility
+    end
   end
 
   # Writes the current solution into the value of every variable in the solver.
@@ -372,7 +400,7 @@ class Cassowary::Solver
   # Writes the current solution into the value of every variable in the solver, and
   # yields each variable whose value changed.
   def update(& : Variable ->) : Nil
-    optimize_objective
+    recovering { optimize_objective }
     @vars.each_value do |info|
       value = value_of(info.symbol)
       variable = info.variable
@@ -387,6 +415,10 @@ class Cassowary::Solver
     @cns.clear
     @vars.clear
     @edits.clear
+    clear_tableau
+  end
+
+  private def clear_tableau : Nil
     @symbols = [Sym::INVALID] of Sym
     @rows = [nil] of Row(Float64)?
     @columns = [nil] of SymSet?
@@ -397,7 +429,49 @@ class Cassowary::Solver
     @artificial = nil
     @dirty = false
     @scale = 1.0
+    @journaling = false
+    @journal.clear
     @journaled = [false]
+    @created.clear
+  end
+
+  # Runs the block; when rounding has corrupted the tableau, rebuilds it and runs the
+  # block once more.
+  private def recovering(& : -> T) : T forall T
+    yield
+  rescue Stall
+    rebuild
+    begin
+      yield
+    rescue Stall
+      raise InternalError.new("Solver failed to converge")
+    end
+  end
+
+  # Rebuilds the tableau from the constraints and edits, discarding accumulated rounding.
+  #
+  # Constraints are added again in their original order; each edit starts from the
+  # constant of its edit constraint and is shifted to its last suggested value.
+  private def rebuild : Nil
+    constraints = @cns.keys
+    edits = @edits.compact_map { |id, info| @vars[id]?.try { |var_info| {var_info.variable, info} } }
+    @cns.clear
+    @vars.clear
+    @edits.clear
+    clear_tableau
+    constraints.each do |constraint|
+      insert(constraint).try { raise InternalError.new("Solver failed to rebuild: #{constraint} conflicts") }
+    end
+    optimize_objective
+    edits.each do |variable, info|
+      tag = @cns[info.constraint]? || next
+      fresh = EditInfo.new(tag, info.constraint, -info.constraint.expression.constant, info.link)
+      @edits[variable.object_id] = fresh
+      shift(variable, fresh, info.constant)
+    end
+    restore_feasibility
+  rescue Stall
+    raise InternalError.new("Solver failed to rebuild")
   end
 
   # Writes the solver's internal state to *io*, for debugging.
@@ -452,8 +526,14 @@ class Cassowary::Solver
     end
   end
 
+  # Only edit constants changed, so a row the dual simplex cannot repair means rounding
+  # has corrupted the tableau.
   private def restore_feasibility : Nil
-    dual_optimize.try { raise InternalError.new("Dual optimize failed") }
+    dual_optimize.try { raise Stall.new }
+  end
+
+  private def pivot_budget : Int32
+    PIVOTS_PER_SYMBOL * @symbols.size + PIVOTS_FLOOR
   end
 
   private def optimize_objective : Nil
@@ -644,10 +724,19 @@ class Cassowary::Solver
   # Picks the symbol to solve a new row for, or `Sym::INVALID` if there is none that
   # keeps the tableau feasible.
   private def choose_subject(row : Row(Float64), tag : Tag) : Sym
-    row.each_symbol { |symbol| return symbol if symbol.external? }
-    return tag.marker if tag.marker.restricted? && row.coefficient_for(tag.marker) < 0.0
-    return tag.other if tag.other.restricted? && row.coefficient_for(tag.other) < 0.0
+    row.each { |symbol, coefficient| return symbol if symbol.external? && pivotable?(coefficient, row) }
+    {tag.marker, tag.other}.each do |symbol|
+      next unless symbol.restricted?
+      coefficient = row.coefficient_for(symbol)
+      return symbol if coefficient < 0.0 && pivotable?(coefficient, row)
+    end
     Sym::INVALID
+  end
+
+  # Returns whether *coefficient* is large enough against the rest of *row* to pivot on.
+  private def pivotable?(coefficient : Float64, row : Row(Float64)) : Bool
+    magnitude = coefficient.abs
+    magnitude >= 1.0 || magnitude >= PIVOT_TOLERANCE * row.max_magnitude
   end
 
   # Substitutes out the symbols of *row* that became basic since it was built.
@@ -708,7 +797,14 @@ class Cassowary::Solver
   private def pivot_out_artificial(artificial_symbol : Sym) : Bool
     basic = take_row?(artificial_symbol) || return true
     return true if basic.empty?
-    entering = basic.find_symbol(&.restricted?) || return false
+    entering = Sym::INVALID
+    largest = 0.0
+    basic.each do |symbol, coefficient|
+      next unless symbol.restricted? && coefficient.abs > largest
+      largest = coefficient.abs
+      entering = symbol
+    end
+    return false if entering.invalid? || !pivotable?(largest, basic)
     basic.solve_for(artificial_symbol, entering)
     substitute(entering, basic)
     put_row(entering, basic)
@@ -829,7 +925,14 @@ class Cassowary::Solver
       recycle(row)
       return true
     end
-    leaving = marker_leaving_symbol(marker) || return false
+    leaving = marker_leaving_symbol(marker)
+    unless leaving
+      # Every row holds *marker* with a coefficient that is rounding noise, so the
+      # constraint no longer shapes the tableau.
+      return false if column(marker).empty?
+      remove_column(marker)
+      return true
+    end
     row = take_row(leaving)
     row.solve_for(leaving, marker)
     substitute(marker, row)
@@ -856,8 +959,13 @@ class Cassowary::Solver
   end
 
   # Minimizes *objective* with the primal simplex method.
+  #
+  # Among rows with the same ratio the lowest basic id leaves, so degenerate pivots do not
+  # depend on hash order.
   private def optimize(objective : Row(T)) : Nil forall T
+    budget = pivot_budget
     while entering = objective.entering_symbol
+      raise Stall.new if (budget -= 1) < 0
       leaving = nil
       best = Float64::MAX
       each_basic_with(entering) do |basic|
@@ -866,7 +974,7 @@ class Cassowary::Solver
         coefficient = row.coefficient_for(entering)
         next unless coefficient < 0.0
         ratio = -row.constant / coefficient
-        if ratio < best
+        if (ratio < best || (ratio == best && leaving && basic.id < leaving.id)) && pivotable?(coefficient, row)
           best = ratio
           leaving = basic
         end
@@ -875,10 +983,11 @@ class Cassowary::Solver
       if leaving
         pivot(leaving, entering)
       else
-        # The objective is bounded below, so an unbounded direction can only come from a
-        # coefficient that rounding left behind. Drop it if it is negligible.
+        # The objective is bounded below, so an unbounded direction can only come from
+        # rounding. A negligible cost is dropped; anything larger means the tableau is
+        # corrupted.
         unless Row.magnitude(objective.coefficient_for(entering)) < RESIDUE * Math.max(1.0, objective.max_magnitude)
-          raise InternalError.new("Objective function is unbounded")
+          raise Stall.new
         end
         objective.remove(entering)
       end
@@ -913,7 +1022,9 @@ class Cassowary::Solver
   end
 
   private def dual_optimize : Sym?
+    budget = pivot_budget
     while leaving = most_infeasible
+      raise Stall.new if (budget -= 1) < 0
       row = row_of(leaving)
 
       entering = Sym::INVALID
@@ -921,7 +1032,7 @@ class Cassowary::Solver
       row.each do |symbol, coefficient|
         next if coefficient <= 0.0 || symbol.dummy?
         ratio = @objective.coefficient_for(symbol) * (1.0 / coefficient)
-        if entering.invalid? || ratio < best
+        if (entering.invalid? || ratio < best) && pivotable?(coefficient, row)
           best = ratio
           entering = symbol
         end
@@ -954,20 +1065,21 @@ class Cassowary::Solver
     first = second = third = nil
     ratio1 = ratio2 = Float64::MAX
     each_basic_with(marker) do |basic|
-      return basic if basic.dummy?
       row = row_of(basic)
       coefficient = row.coefficient_for(marker)
-      if basic.external?
-        third = basic
+      if basic.dummy? || basic.external?
+        next unless pivotable?(coefficient, row)
+        return basic if basic.dummy?
+        third ||= basic
       elsif coefficient < 0.0
         ratio = -row.constant / coefficient
-        if ratio < ratio1
+        if ratio < ratio1 && pivotable?(coefficient, row)
           ratio1 = ratio
           first = basic
         end
       else
         ratio = row.constant / coefficient
-        if ratio < ratio2
+        if ratio < ratio2 && pivotable?(coefficient, row)
           ratio2 = ratio
           second = basic
         end

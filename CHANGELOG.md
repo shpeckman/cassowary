@@ -19,6 +19,11 @@
 - NaN and infinite coefficients, constants, strength components and suggested values
   raise `ArgumentError` instead of corrupting the solver; dividing by zero raises
   `DivisionByZeroError`.
+- Long sessions that keep replacing constraints and re-suggesting edits, such as a
+  tiling layout rebuilt window by window, could make the simplex cycle forever or raise
+  `InternalError` ("Objective function is unbounded", "Failed to find leaving row"). Pivots
+  now skip pivot elements that are rounding noise, objective residue is zeroed, and when
+  rounding still stalls the solver it rebuilds its tableau from its constraints and edits.
 
 ## 0.1.0 (2026-11-27)
 

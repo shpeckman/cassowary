@@ -33,6 +33,33 @@ private class Cassowary::Row(T)
     value.near_zero?
   end
 
+  # Returns *a* + *b*.
+  def self.sum(a : Float64, b : Float64) : Float64
+    a + b
+  end
+
+  # Returns *a* + *b*, cleaned like `.clean`.
+  def self.sum(a : Cost, b : Cost) : Cost
+    clean(a + b)
+  end
+
+  # Returns *value*; a coefficient near zero is dropped whole.
+  def self.clean(value : Float64) : Float64
+    value
+  end
+
+  # Returns *value* with every level that is near zero set to exactly zero.
+  #
+  # A cell is dropped only when all levels are near zero, so a level the sign test
+  # already reads as zero would otherwise keep its residue. Pivots multiply that residue
+  # into other cells, where it adds up past `NEAR_ZERO`, flips sign tests and makes the
+  # simplex cycle.
+  def self.clean(value : Cost) : Cost
+    Cost.new(near_zero?(value.strong) ? 0.0 : value.strong,
+      near_zero?(value.medium) ? 0.0 : value.medium,
+      near_zero?(value.weak) ? 0.0 : value.weak)
+  end
+
   def self.magnitude(value : Float64) : Float64
     value.abs
   end
@@ -126,7 +153,7 @@ private class Cassowary::Row(T)
   def insert(symbol : Sym, coefficient : T, & : Sym, Bool ->) : Nil
     i = search(symbol)
     if i >= 0
-      sum = @coefficients[i] + coefficient
+      sum = Row.sum(@coefficients[i], coefficient)
       if Row.near_zero?(sum)
         delete_at(i)
         yield symbol, false
@@ -134,7 +161,7 @@ private class Cassowary::Row(T)
         @coefficients[i] = sum
       end
     elsif !Row.near_zero?(coefficient)
-      insert_at(~i, symbol, coefficient)
+      insert_at(~i, symbol, Row.clean(coefficient))
       yield symbol, true
     end
   end
@@ -269,7 +296,7 @@ private class Cassowary::Row(T)
 
       if i >= first && symbols[i].bits == bits
         symbol = symbols[i]
-        value = coefficients[i] + coefficient * other_coefficients[j]
+        value = Row.sum(coefficients[i], coefficient * other_coefficients[j])
         if Row.near_zero?(value)
           yield symbol, false
         else
@@ -280,7 +307,7 @@ private class Cassowary::Row(T)
         i -= 1
       else
         symbol = other_symbols[j]
-        value = coefficient * other_coefficients[j]
+        value = Row.clean(coefficient * other_coefficients[j])
         unless Row.near_zero?(value)
           symbols[w] = symbol
           coefficients[w] = value
