@@ -437,4 +437,100 @@ describe Solver do
     first[other].should eq(0.0)
     x.value.should eq(0.0)
   end
+
+  it "reads the value of an expression" do
+    x = Variable.new("x")
+    y = Variable.new("y")
+    solver = Solver.new
+    solver.add(x == 3, y == 4)
+    solver[x + 2 * y - 1].should eq(10.0)
+    x.value.should eq(0.0)
+  end
+
+  it "holds an edit variable at its solved value until the first suggestion" do
+    x = Variable.new("x")
+    solver = Solver.new
+    solver.add((x == 40).strength(:weak))
+    solver.add_edit(x).should be(x)
+    solver.update
+    x.value.should eq(40.0)
+    solver.suggest(x, 70)
+    solver.update
+    x.value.should eq(70.0)
+  end
+
+  it "edits an expression through a variable that stands for it" do
+    left = Variable.new("left")
+    width = Variable.new("width")
+    solver = Solver.new
+    solver.add(left == 100, (width == 200).strength(:weak))
+    right = solver.add_edit(left + width)
+    solver.has_edit?(right).should be_true
+    solver[right].should eq(300.0)
+    solver.suggest(right, 450)
+    solver.update
+    width.value.should eq(350.0)
+    right.value.should eq(450.0)
+    solver.constraints.size.should eq(2)
+    solver.remove_edit(right)
+    solver.has_edit?(right).should be_false
+    solver.update
+    width.value.should eq(200.0)
+  end
+
+  it "edits an expression in a block" do
+    left = Variable.new("left")
+    width = Variable.new("width")
+    solver = Solver.new
+    solver.add(left == 10, (width == 20).strength(:weak), width >= 5)
+    solver.edit(left + width) do |edit|
+      edit.suggest(0)
+      solver.update
+      width.value.should eq(5.0)
+    end
+    solver.update
+    width.value.should eq(20.0)
+    solver.constraints.size.should eq(3)
+  end
+
+  it "rejects a required expression edit" do
+    x = Variable.new("x")
+    solver = Solver.new
+    expect_raises(BadRequiredStrength) { solver.add_edit(x + 1, :required) }
+    solver.constraints.should be_empty
+  end
+
+  it "rejects suggestions that aren't finite before changing anything" do
+    x = Variable.new("x")
+    y = Variable.new("y")
+    solver = Solver.new
+    solver.add_edit(x)
+    solver.add_edit(y)
+    solver.suggest(x, 5)
+    expect_raises(ArgumentError) { solver.suggest(x, Float64::NAN) }
+    expect_raises(ArgumentError) { solver.suggest([{y, 3}, {x, Float64::INFINITY}]) }
+    solver.update
+    x.value.should eq(5.0)
+    y.value.should eq(0.0)
+  end
+
+  it "solves constraints with tiny and huge coefficients" do
+    x = Variable.new("x")
+    y = Variable.new("y")
+    solver = Solver.new
+    solver.add(x * 1e-12 == 1)
+    solver.add(y * 1e12 == 3e12)
+    solver.update
+    x.value.should be_close(1e12, 1.0)
+    y.value.should be_close(3.0, 1e-9)
+  end
+
+  it "trades off scaled constraints in expression units" do
+    x = Variable.new("x")
+    solver = Solver.new
+    solver.add((x * 1000 == 1000).strength(:weak))
+    solver.add((x == 5).strength(:weak))
+    solver.update
+    x.value.should eq(1.0)
+  end
 end

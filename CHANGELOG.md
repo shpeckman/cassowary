@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Solver#add_edit(expression)` edits an expression, such as a right edge
+  `left + width`, through a variable it returns; `Solver#edit` accepts expressions too.
+- `Solver#[](expression)` reads an expression's value in the solution.
+- `Solver#add_edit(variable)` returns the variable.
+
+### Fixed
+
+- `add_edit` holds the variable at its current value until the first `suggest`; it
+  pulled the variable towards 0 before.
+- Coefficients far from 1 (`x * 1e-12 == 1`) were dropped as zero and made satisfiable
+  constraints unsatisfiable; each constraint's row is now divided by its largest
+  coefficient.
+- NaN and infinite coefficients, constants, strength components and suggested values
+  raise `ArgumentError` instead of corrupting the solver; dividing by zero raises
+  `DivisionByZeroError`.
+
 ## 0.1.0 (2026-11-27)
 
 First release.

@@ -56,7 +56,10 @@ module Cassowary::Operand
   end
 
   # Returns this operand divided by *other*.
+  #
+  # Raises `DivisionByZeroError` if *other* is zero.
   def /(other : Number) : Expression
+    raise DivisionByZeroError.new if other == 0
     scaled(1.0 / other.to_f64)
   end
 

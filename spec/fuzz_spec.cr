@@ -34,8 +34,8 @@ end
 # Checks that *solver* reaches the same cost per strength level as a fresh solver given
 # the same constraints in another order, up to rounding at coordinates near *bound*.
 private def check_optimal(solver : Solver, random : Random, required : Array(Constraint),
-                          optional : Array(Constraint), suggested : Hash(Variable, Float64), bound : Float64) : Nil
-  edits = suggested.map { |variable, value| (variable == value).strength(:strong) }
+                          optional : Array(Constraint), suggested : Hash(Variable, {Expression, Float64}), bound : Float64) : Nil
+  edits = suggested.map { |_, (expression, value)| (expression == value).strength(:strong) }
   solver.update
   expected = violation_costs(optional + edits)
 
@@ -77,6 +77,9 @@ end
 # Magnitudes the fuzzed coordinates are scaled by.
 private FUZZ_SCALES = {1.0, 1.0e4, 1.0e7}
 
+# Factors required constraints are multiplied by; the solution must not depend on them.
+private FUZZ_FACTORS = {1.0, 1.0, 1.0e-6, 1.0e6}
+
 describe "Solver fuzzing" do
   FUZZ_SCALES.each do |scale|
     FUZZ_SEEDS.times do |seed|
@@ -93,7 +96,8 @@ describe "Solver fuzzing" do
         solver = Solver.new
         required = [] of Constraint
         optional = [] of Constraint
-        suggested = Hash(Variable, Float64).new.compare_by_identity
+        suggested = Hash(Variable, {Expression, Float64}).new.compare_by_identity
+        factors = Hash(Constraint, Float64).new.compare_by_identity
         variables.each do |v|
           required << solver.add(v >= -bound)
           required << solver.add(v <= bound)
@@ -104,11 +108,13 @@ describe "Solver fuzzing" do
           when 0..2
             expression = random_expression(random, variables)
             at = value_at.call(expression)
+            factor = FUZZ_FACTORS.sample(random)
             constraint = case random.rand(3)
-                         when 0 then expression <= at + random.rand(0..20) * scale
-                         when 1 then expression >= at - random.rand(0..20) * scale
-                         else        expression == at
+                         when 0 then expression * factor <= (at + random.rand(0..20) * scale) * factor
+                         when 1 then expression * factor >= (at - random.rand(0..20) * scale) * factor
+                         else        expression * factor == at * factor
                          end
+            factors[constraint] = factor
             required << solver.add(constraint)
           when 3..4
             strength = {Strength::Preset::Weak, Strength::Preset::Medium, Strength::Preset::Strong}.sample(random)
@@ -128,16 +134,22 @@ describe "Solver fuzzing" do
           when 7
             solver.remove(optional.delete_at(random.rand(optional.size))) unless optional.empty?
           when 8
-            variable = variables.sample(random)
-            solver.add_edit(variable, :strong) unless solver.has_edit?(variable)
             value = random.rand(-1500..1500) * scale
-            solver.suggest(variable, value)
-            suggested[variable] = value
+            if random.rand(3) == 0
+              expression = random_expression(random, variables)
+              edited = solver.add_edit(expression, :strong)
+            else
+              edited = variables.sample(random)
+              solver.add_edit(edited, :strong) unless solver.has_edit?(edited)
+              expression = edited.to_expression
+            end
+            solver.suggest(edited, value)
+            suggested[edited] = {expression, value}
           else
-            variable = variables.sample(random)
-            if solver.has_edit?(variable)
-              solver.remove_edit(variable)
-              suggested.delete(variable)
+            unless suggested.empty?
+              edited = suggested.keys.sample(random)
+              solver.remove_edit(edited)
+              suggested.delete(edited)
             end
           end
 
@@ -147,14 +159,16 @@ describe "Solver fuzzing" do
           listed.size.should eq(required.size + optional.size)
           (required + optional).each { |added| listed.any?(&.same?(added)).should be_true }
           # Rounding grows with the largest coordinate, not with each constraint's own terms.
-          required.each { |held| (held.violated? && held.expression.value.abs > 1.0e-12 * bound).should be_false }
+          required.each do |held|
+            (held.violated? && held.expression.value.abs > 1.0e-12 * bound * factors.fetch(held, 1.0)).should be_false
+          end
           check_column_index(solver)
           check_optimal(solver, random, required, optional, suggested, bound) if step % 25 == 24
         end
 
         required.each { |constraint| solver.remove(constraint) }
         optional.each { |constraint| solver.remove(constraint) }
-        variables.each { |v| solver.remove_edit(v) if solver.has_edit?(v) }
+        suggested.each_key { |edited| solver.remove_edit(edited) }
         solver.@rows.all?(Nil).should be_true
         solver.@columns.all? { |column| column.nil? || column.empty? }.should be_true
         solver.@objective.empty?.should be_true

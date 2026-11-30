@@ -24,10 +24,27 @@ class Cassowary::Constraint
   getter operator : Operator
   getter strength : Strength
 
+  # The largest coefficient magnitude of the expression, or 1 without terms; the solver
+  # divides the constraint's row by it.
+  protected getter magnitude : Float64
+
   # Creates a constraint stating that *expression* relates to zero by *operator*.
+  #
+  # Raises `ArgumentError` if a coefficient or the constant of *expression* is NaN or
+  # infinite.
   def initialize(expression : Expression, @operator : Operator, strength : Strength | Strength::Preset = Strength::REQUIRED)
+    unless expression.constant.finite? && expression.terms.all?(&.coefficient.finite?)
+      raise ArgumentError.new("Constraint needs finite coefficients and constant: #{expression}")
+    end
     @expression = expression.reduce
     @strength = strength.is_a?(Strength::Preset) ? strength.strength : strength
+    largest = @expression.terms.max_of?(&.coefficient.abs) || 0.0
+    @magnitude = largest > 0.0 ? largest : 1.0
+  end
+
+  # The constant of the expression divided by `#magnitude`, as the solver's row holds it.
+  protected def scaled_constant : Float64
+    @expression.constant / @magnitude
   end
 
   # Returns a copy of this constraint with *strength*.

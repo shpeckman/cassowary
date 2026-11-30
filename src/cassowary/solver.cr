@@ -9,17 +9,23 @@ private struct Cassowary::Tag
   end
 end
 
-# The constraint behind an edit variable and its last suggested value.
+# The constraint behind an edit variable, its last suggested value, and for an edited
+# expression the required constraint that ties the variable to it.
 private struct Cassowary::EditInfo
   getter tag : Tag
   getter constraint : Constraint
   getter constant : Float64
+  getter link : Constraint?
 
-  def initialize(@tag : Tag, @constraint : Constraint, @constant : Float64 = 0.0)
+  def initialize(@tag : Tag, @constraint : Constraint, @constant : Float64, @link : Constraint? = nil)
   end
 
   def with_constant(constant : Float64) : EditInfo
-    EditInfo.new(@tag, @constraint, constant)
+    EditInfo.new(@tag, @constraint, constant, @link)
+  end
+
+  def with_link(link : Constraint) : EditInfo
+    EditInfo.new(@tag, @constraint, @constant, link)
   end
 end
 
@@ -95,7 +101,7 @@ class Cassowary::Solver
   def add(constraint : Constraint) : Constraint
     raise DuplicateConstraint.new(constraint) if @cns.has_key?(constraint)
 
-    grow_scale(constraint.expression.constant)
+    grow_scale(constraint.scaled_constant)
     tag, row = create_row(constraint)
     subject = choose_subject(row, tag)
     conflicts = nil
@@ -167,7 +173,7 @@ class Cassowary::Solver
     drop_symbol(tag.other) unless tag.other.invalid?
     each_variable(constraint) { |variable| release(variable) }
     @dirty = true
-    shrink_scale if constraint.expression.constant.abs >= @scale
+    shrink_scale if constraint.scaled_constant.abs >= @scale
   end
 
   # Removes every constraint of *constraints*.
@@ -222,8 +228,12 @@ class Cassowary::Solver
 
   # Returns the constraints added with `#add`, in the order they were added.
   def constraints : Array(Constraint)
-    edits = @edits.each_value.map(&.constraint).to_set
-    @cns.keys.reject { |constraint| edits.includes?(constraint) }
+    hidden = Set(Constraint).new
+    @edits.each_value do |info|
+      hidden << info.constraint
+      info.link.try { |link| hidden << link }
+    end
+    @cns.keys.reject { |constraint| hidden.includes?(constraint) }
   end
 
   # Returns the value the solver assigns *variable*, without writing it into the
@@ -235,18 +245,55 @@ class Cassowary::Solver
     value_of(@vars[variable.object_id]?.try(&.symbol))
   end
 
-  # Makes *variable* an edit variable with *strength*, so `#suggest` can steer it.
+  # Returns the value of *expression* under the solver's solution, without writing
+  # into any variable.
+  def [](expression : Expression) : Float64
+    optimize_objective
+    expression.terms.sum(expression.constant) do |term|
+      term.coefficient * value_of(@vars[term.variable.object_id]?.try(&.symbol))
+    end
+  end
+
+  # Makes *variable* an edit variable with *strength*, so `#suggest` can steer it, and
+  # returns *variable*.
   #
+  # The edit holds *variable* at its current solved value until the first `#suggest`.
   # Raises `DuplicateEdit` if *variable* is already an edit variable and
   # `BadRequiredStrength` if *strength* is required.
-  def add_edit(variable : Variable, strength : Strength | Strength::Preset = Strength::STRONG) : Nil
+  def add_edit(variable : Variable, strength : Strength | Strength::Preset = Strength::STRONG) : Variable
     strength = strength.strength if strength.is_a?(Strength::Preset)
     raise DuplicateEdit.new(variable) if @edits.has_key?(variable.object_id)
     raise BadRequiredStrength.new(variable) if strength.required?
 
-    constraint = Constraint.new(variable.to_expression, :equal, strength)
+    current = self[variable]
+    constraint = Constraint.new(variable - current, :equal, strength)
     add(constraint)
-    @edits[variable.object_id] = EditInfo.new(@cns[constraint], constraint)
+    @edits[variable.object_id] = EditInfo.new(@cns[constraint], constraint, current)
+    variable
+  end
+
+  # Makes *expression*, such as the right edge `left + width`, editable with
+  # *strength*, and returns a new variable that stands for it: pass that variable to
+  # `#suggest`, `#remove_edit` and `#has_edit?`.
+  #
+  # The variable equals *expression* through a required constraint, which
+  # `#remove_edit` removes again; `#update` writes its value too. The edit holds
+  # *expression* at its current solved value until the first `#suggest`. Raises
+  # `BadRequiredStrength` if *strength* is required.
+  #
+  # ```
+  # right = solver.add_edit(left + width)
+  # solver.suggest(right, 300)
+  # ```
+  def add_edit(expression : Operand, strength : Strength | Strength::Preset = Strength::STRONG) : Variable
+    strength = strength.strength if strength.is_a?(Strength::Preset)
+    variable = Variable.new(expression.to_expression.to_s)
+    raise BadRequiredStrength.new(variable) if strength.required?
+
+    link = add(variable - expression == 0)
+    add_edit(variable, strength)
+    @edits.update(variable.object_id, &.with_link(link))
+    variable
   end
 
   # Stops *variable* from being an edit variable.
@@ -255,6 +302,7 @@ class Cassowary::Solver
   def remove_edit(variable : Variable) : Nil
     info = edit_info(variable)
     remove(info.constraint)
+    info.link.try { |link| remove(link) }
     @edits.delete(variable.object_id)
     shrink_scale if info.constant.abs >= @scale
   end
@@ -276,20 +324,22 @@ class Cassowary::Solver
   #   solver.update
   # end
   # ```
-  def edit(variable : Variable, strength : Strength | Strength::Preset = Strength::STRONG, & : Edit ->) : Nil
-    add_edit(variable, strength)
+  def edit(variable : Operand, strength : Strength | Strength::Preset = Strength::STRONG, & : Edit ->) : Nil
+    edited = add_edit(variable, strength)
     begin
-      yield Edit.new(self, variable)
+      yield Edit.new(self, edited)
     ensure
-      remove_edit(variable) if has_edit?(variable)
+      remove_edit(edited) if has_edit?(edited)
     end
   end
 
   # Suggests *value* for the edit variable *variable*.
   #
-  # Raises `UnknownEdit` if *variable* is not an edit variable.
+  # Raises `UnknownEdit` if *variable* is not an edit variable and `ArgumentError` if
+  # *value* is NaN or infinite.
   def suggest(variable : Variable, value : Number) : Nil
     info = edit_info(variable)
+    check_finite(value)
     optimize_objective
     shift(variable, info, value.to_f64)
     restore_feasibility
@@ -298,14 +348,17 @@ class Cassowary::Solver
   # Suggests a value for each edit variable in *values*, a collection of
   # `{variable, value}` pairs, at once.
   #
-  # Raises `UnknownEdit`, before changing anything, if a variable is not an edit
-  # variable.
+  # Raises `UnknownEdit` or `ArgumentError`, before changing anything, if a variable is
+  # not an edit variable or a value is NaN or infinite.
   #
   # ```
   # solver.suggest([{width, 250}, {height, 100}])
   # ```
   def suggest(values : Enumerable({Variable, Number})) : Nil
-    values.each { |variable, _| edit_info(variable) }
+    values.each do |variable, value|
+      edit_info(variable)
+      check_finite(value)
+    end
     optimize_objective
     values.each { |variable, value| shift(variable, edit_info(variable), value.to_f64) }
     restore_feasibility
@@ -369,6 +422,10 @@ class Cassowary::Solver
   # :ditto:
   def dump : String
     String.build { |io| dump(io) }
+  end
+
+  private def check_finite(value : Number) : Nil
+    raise ArgumentError.new("Suggested value must be finite: #{value}") unless value.to_f64.finite?
   end
 
   private def edit_info(variable : Variable) : EditInfo
@@ -453,7 +510,7 @@ class Cassowary::Solver
   # Yields each variable of *constraint* that has a column in the tableau.
   private def each_variable(constraint : Constraint, & : Variable ->) : Nil
     constraint.expression.terms.each do |term|
-      yield term.variable unless Row.near_zero?(term.coefficient)
+      yield term.variable unless Row.near_zero?(term.coefficient / constraint.magnitude)
     end
   end
 
@@ -536,16 +593,18 @@ class Cassowary::Solver
   private def create_row(constraint : Constraint) : {Tag, Row(Float64)}
     expression = constraint.expression
     strength = constraint.strength
+    magnitude = constraint.magnitude
     row = spare_row
-    row.clear(expression.constant)
+    row.clear(constraint.scaled_constant)
 
     expression.terms.each do |term|
-      next if Row.near_zero?(term.coefficient)
+      coefficient = term.coefficient / magnitude
+      next if Row.near_zero?(coefficient)
       symbol = var_symbol(term.variable)
       if basic = @rows[symbol.id]
-        row.insert(basic, term.coefficient)
+        row.insert(basic, coefficient)
       else
-        row.insert(symbol, term.coefficient)
+        row.insert(symbol, coefficient)
       end
     end
 
@@ -558,7 +617,7 @@ class Cassowary::Solver
               Tag.new(slack)
             else
               error = new_symbol(:error)
-              row.insert(error, -coefficient)
+              row.insert(error, -coefficient / magnitude)
               @objective.insert(error, strength.cost)
               Tag.new(slack, error)
             end
@@ -570,8 +629,8 @@ class Cassowary::Solver
             else
               plus = new_symbol(:error)
               minus = new_symbol(:error)
-              row.insert(plus, -1.0)
-              row.insert(minus, 1.0)
+              row.insert(plus, -1.0 / magnitude)
+              row.insert(minus, 1.0 / magnitude)
               @objective.insert(plus, strength.cost)
               @objective.insert(minus, strength.cost)
               Tag.new(plus, minus)
@@ -737,7 +796,7 @@ class Cassowary::Solver
   # left.
   private def shrink_scale : Nil
     @scale = 1.0
-    @cns.each_key { |constraint| grow_scale(constraint.expression.constant) }
+    @cns.each_key { |constraint| grow_scale(constraint.scaled_constant) }
     @edits.each_value { |info| grow_scale(info.constant) }
   end
 

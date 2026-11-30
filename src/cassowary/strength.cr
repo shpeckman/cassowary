@@ -38,9 +38,13 @@ struct Cassowary::Strength
 
   # Creates a strength from its *strong*, *medium* and *weak* components, each multiplied by *weight*.
   #
-  # Each weighted component is clamped to `0..1000`.
+  # Each weighted component is clamped to `0..1000`. Raises `ArgumentError` if a
+  # component or *weight* is NaN or infinite.
   def initialize(strong : Number, medium : Number, weak : Number, weight : Number = 1.0)
     w = weight.to_f64
+    unless {strong, medium, weak, weight}.all?(&.to_f64.finite?)
+      raise ArgumentError.new("Strength needs finite components and weight")
+    end
     @cost = Cost.new(
       (strong.to_f64 * w).clamp(0.0, LEVEL_MAX),
       (medium.to_f64 * w).clamp(0.0, LEVEL_MAX),

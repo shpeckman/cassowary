@@ -35,4 +35,9 @@ describe Strength do
   it "maps presets to strengths" do
     Strength::Preset::Medium.strength.should eq(Strength::MEDIUM)
   end
+
+  it "rejects components and weights that aren't finite" do
+    expect_raises(ArgumentError) { Strength.new(Float64::NAN, 0, 0) }
+    expect_raises(ArgumentError) { Strength.new(1, 0, 0, Float64::INFINITY) }
+  end
 end

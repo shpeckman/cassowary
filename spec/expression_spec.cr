@@ -36,4 +36,10 @@ describe Expression do
   it "builds an expression from a constant" do
     Expression.new(5).constant.should eq(5.0)
   end
+
+  it "raises on division by zero" do
+    x = Variable.new("x")
+    expect_raises(DivisionByZeroError) { x / 0 }
+    expect_raises(DivisionByZeroError) { (x + 1) / 0.0 }
+  end
 end

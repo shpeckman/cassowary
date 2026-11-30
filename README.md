@@ -102,7 +102,11 @@ values, which is useful after `Solver#update` to see which optional constraints 
 It ignores differences below 1e-8 of the constraint's largest term or constant. The
 solver's own tolerance scales with the largest constant it has been given, so
 coordinates far from 1 (1e4, 1e7) solve as reliably as small ones; rounding then grows
-with that magnitude, so a constraint near zero can report a tiny violation.
+with that magnitude, so a constraint near zero can report a tiny violation. Coefficients
+are compared relative to the largest one in their constraint, so `x * 1e-12 == 1` and
+`x * 1e12 == 3e12` solve exactly. A constraint's violation counts in its own units:
+`(x * 1000 == 1000).strength(:weak)` weighs 1000 times more per unit of `x` than
+`(x == 5).strength(:weak)`.
 
 ### Strengths
 
@@ -132,14 +136,16 @@ multiplied by the component.
 | `has?(constraint)`                                | whether the constraint is in the solver                                            |
 | `constraints`                                     | the added constraints, in the order they were added                                |
 | `explain(constraint)`                             | a minimal set of required constraints a rejected constraint conflicts with         |
-| `add_edit(variable, strength = :strong)`          | makes a variable steerable by `suggest`                                            |
+| `add_edit(variable, strength = :strong)`          | makes a variable steerable by `suggest`, held at its current value; returns it     |
+| `add_edit(expression, strength = :strong)`        | makes an expression such as `left + width` steerable; returns the variable to pass to `suggest`, `remove_edit` and `has_edit?` |
 | `remove_edit(variable)`                           | stops a variable from being an edit variable                                       |
 | `has_edit?(variable)`                             | whether the variable is an edit variable                                           |
-| `edit(variable, strength = :strong) { \|edit\| }` | makes a variable an edit variable for the block; `edit.suggest(value)` steers it   |
+| `edit(operand, strength = :strong) { \|edit\| }`  | makes a variable or expression editable for the block; `edit.suggest(value)` steers it |
 | `suggest(variable, value)`                        | suggests a value for an edit variable                                              |
 | `suggest(values)`                                 | suggests values for several edit variables at once, from `{variable, value}` pairs |
 | `update`                                          | writes the solution into the variables                                             |
 | `[](variable)`                                    | the variable's value in the solution, without writing it into the variable         |
+| `[](expression)`                                  | the expression's value in the solution                                             |
 | `update { \|variable\| }`                         | writes the solution and yields each variable whose value changed                   |
 | `reset`                                           | removes every constraint and edit variable                                         |
 | `dump` / `dump(io)`                               | describes the internal state, for debugging                                        |
@@ -157,6 +163,9 @@ All errors inherit from `Cassowary::Error`.
 | `BadRequiredStrength`     | `add_edit`               | the edit strength is required                                                                                                                                                |
 | `UnknownEdit`             | `remove_edit`, `suggest` | the variable is not an edit variable; `suggest(values)` checks every variable before changing anything                                                                       |
 | `InternalError`           | any                      | a solver bug                                                                                                                                                                 |
+
+Building a constraint or strength from NaN or infinite numbers, and suggesting such a
+value, raise `ArgumentError`; dividing an operand by zero raises `DivisionByZeroError`.
 
 ## Development
 

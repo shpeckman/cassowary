@@ -73,4 +73,10 @@ describe Constraint do
     (-x).to_s.should eq("-x")
     Expression.new(5).to_s.should eq("5")
   end
+
+  it "rejects coefficients and constants that aren't finite" do
+    x = Variable.new("x")
+    expect_raises(ArgumentError) { x * Float64::NAN == 1 }
+    expect_raises(ArgumentError) { x == Float64::INFINITY }
+  end
 end
